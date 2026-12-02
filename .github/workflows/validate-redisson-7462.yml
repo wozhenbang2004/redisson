@@ -1,0 +1,79 @@
+name: Redisson #7462 released baseline
+
+on:
+  push:
+    branches:
+      - validation/redisson-7462
+
+permissions:
+  contents: read
+
+jobs:
+  released-baseline:
+    if: github.repository == 'wozhenbang2004/redisson' && github.ref == 'refs/heads/validation/redisson-7462'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      REDIS_VERSION: '8.6.8'
+      REDISSON_VERSION: '4.8.0'
+      REDIS_SHA256: a302a65b6d3bc858e5f44f7c9a487228ab0fea009d17504358f9954552bdb605
+      REDISSON_SHA256: dc747e5e0cd3df8193a179c3e1ed763286c17eb107139d3200ee8856849a8ca9
+    steps:
+      - name: Check out validation files
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Set up Java 25
+        uses: actions/setup-java@dded0888837ed1f317902acf8a20df0ad188d165 # v5.0.0
+        with:
+          distribution: temurin
+          java-version: '25'
+      - name: Fetch and verify genuine releases
+        shell: bash
+        run: |
+          work="$RUNNER_TEMP/redisson-7462"
+          mkdir -p "$work/evidence" "$work/classes"
+          curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' --connect-timeout 10 --max-time 120 \
+            "https://download.redis.io/releases/redis-$REDIS_VERSION.tar.gz" -o "$work/redis.tar.gz"
+          curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' --connect-timeout 10 --max-time 120 \
+            "https://repo.maven.apache.org/maven2/org/redisson/redisson-all/$REDISSON_VERSION/redisson-all-$REDISSON_VERSION.jar" -o "$work/redisson-all.jar"
+          printf '%s  %s\n' "$REDIS_SHA256" "$work/redis.tar.gz" "$REDISSON_SHA256" "$work/redisson-all.jar" \
+            | sha256sum --check | tee "$work/evidence/verified-inputs.log"
+          unzip -tq "$work/redisson-all.jar"
+          unzip -p "$work/redisson-all.jar" META-INF/maven/org.redisson/redisson-all/pom.properties \
+            | tr -d '\r' | tee "$work/evidence/redisson-pom-properties.log"
+          grep -Fx "version=$REDISSON_VERSION" "$work/evidence/redisson-pom-properties.log"
+          grep -Fx 'artifactId=redisson-all' "$work/evidence/redisson-pom-properties.log"
+          grep -Fx 'groupId=org.redisson' "$work/evidence/redisson-pom-properties.log"
+          tar -xzf "$work/redis.tar.gz" -C "$work"
+      - name: Build stock Redis and compile the probe
+        shell: bash
+        run: |
+          work="$RUNNER_TEMP/redisson-7462"
+          make -C "$work/redis-$REDIS_VERSION/src" -j2 MALLOC=libc BUILD_TLS=no BUILD_WITH_MODULES=no redis-server redis-cli \
+            2>&1 | tee "$work/evidence/redis-build.log"
+          "$work/redis-$REDIS_VERSION/src/redis-server" --version | tee "$work/evidence/redis-version.log"
+          grep -F "v=$REDIS_VERSION " "$work/evidence/redis-version.log"
+          java -version 2>&1 | tee "$work/evidence/java-version.log"
+          javac --release 17 -cp "$work/redisson-all.jar" -d "$work/classes" \
+            .github/validation/redisson-7462/CacheClient.java
+      - name: Reproduce stale cache on stock with real replica acknowledgement
+        shell: bash
+        run: |
+          work="$RUNNER_TEMP/redisson-7462"
+          EXPECTATION=stock \
+          STATE="$work/evidence" \
+          REDISBIN="$work/redis-$REDIS_VERSION/src" \
+          JAVABIN="$JAVA_HOME/bin" \
+          REDISSON_JAR="$work/redisson-all.jar" \
+          JAVA_CLASSES="$work/classes" \
+            python3 -u .github/validation/redisson-7462/native-java-client-recipe.py \
+            2>&1 | tee "$work/evidence/redisson-baseline.log"
+      - name: Keep evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: redisson-7462-baseline-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/redisson-7462/evidence
+          if-no-files-found: warn
+          retention-days: 3
